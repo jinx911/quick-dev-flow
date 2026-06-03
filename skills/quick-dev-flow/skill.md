@@ -6,6 +6,7 @@ tags: [jira, workflow, tdd, code-review, automation]
 dependencies:
   skills:
     - init-quick-dev-flow
+    - git-ops
   mcp_servers:
     - name: atlassian-rovo
       required: true
@@ -19,7 +20,8 @@ dependencies:
 Quick-dev-flow compresses the full development lifecycle into 3 Workflow phases. All user interaction happens in a pre-flight step, then the Workflow runs fully automatic.
 
 ```
-Pre-flight (interactive)    → Phase 1: Design + Plan + Branch (parallel)
+Pre-flight (interactive)    → /git-ops 创建分支
+                            → Phase 1: Design + Plan
                             → Phase 2: TDD Implementation (pipeline)
                             → Phase 3: Review + Test + Finalize (parallel → finalize)
 ```
@@ -94,18 +96,42 @@ AskUserQuestion: "Which approach do you prefer?" (Options: A, B, + "Other")
 
 Save user selection.
 
-### 0.5 Final Confirmation (AskUserQuestion)
+### 0.5 Create Branch (via /git-ops)
+
+Branch creation uses `/git-ops` for safety (branch protection, stash handling, multi-repo support).
+
+Invoke the `git-ops` Skill tool:
+
+```
+Skill: "git-ops"
+Args: "创建分支 {branch_name}"
+```
+
+The git-ops skill reads `{root_path}/.claude/project-config.md` for branch protection rules and repo architecture. It handles:
+
+- Protected branch checks (master/test/pre)
+- Stash fallback if uncommitted changes exist
+- Multi-repo support (creates branch in correct repos)
+- Conflict prevention (fetch + pull before branching)
+
+After git-ops completes, verify:
+- Branch exists: `git -C {repo_path} branch --list {branch_name}`
+- Branch is based on latest main: `git -C {repo_path} log --oneline -1`
+
+If git-ops reports an error → AskUserQuestion whether to proceed or abort.
+
+### 0.6 Final Confirmation (AskUserQuestion)
 
 ```
 ## Ready to Execute
 
 Issue: {issue_key} — {title}
 Approach: {selected approach}
-Branch: {branch_name}
+Branch: {branch_name} (already created ✓)
 Repo: {repo_path}
 
 The Workflow will:
-1. Generate design + task breakdown + create branch (parallel)
+1. Generate design + task breakdown (architect-planner)
 2. Implement all tasks with TDD discipline (sequential pipeline)
 3. Review + test (parallel) → fix issues if needed → commit + push + update Jira
 
@@ -114,7 +140,7 @@ This runs fully automatic. Estimated: 10-30 minutes depending on complexity.
 
 AskUserQuestion: "Start the Workflow?" → User confirms.
 
-### 0.6 Assemble args and Invoke Workflow
+### 0.7 Assemble args and Invoke Workflow
 
 Assemble the `args` object:
 
@@ -162,7 +188,7 @@ export const meta = {
   name: 'quick-dev-flow',
   description: 'Automated development pipeline — design, TDD implement, review, test, finalize',
   phases: [
-    { title: 'Design + Plan + Branch', detail: 'Generate design, task breakdown, and create feature branch' },
+    { title: 'Design + Plan', detail: 'Generate design and task breakdown' },
     { title: 'TDD Implementation', detail: 'Execute tasks with RED→GREEN→REFACTOR cycle' },
     { title: 'Review + Test + Finalize', detail: 'Parallel review and test, then commit, push, update Jira' },
   ],
@@ -205,17 +231,6 @@ const DESIGN_PLAN_SCHEMA = {
     design_decisions: { type: 'array', items: { type: 'string' } },
   },
   required: ['design_summary', 'key_files', 'tasks'],
-}
-
-const BRANCH_SCHEMA = {
-  type: 'object',
-  properties: {
-    branch: { type: 'string' },
-    base_commit: { type: 'string' },
-    success: { type: 'boolean' },
-    error: { type: 'string' },
-  },
-  required: ['branch', 'success'],
 }
 
 const TASK_RESULT_SCHEMA = {
@@ -303,14 +318,13 @@ const FINALIZE_SCHEMA = {
 const ctx = args.project_context
 const issueKey = args.issue_key
 
-// ── Phase 1: Design + Plan + Branch ──
-phase('Design + Plan + Branch')
+// ── Phase 1: Design + Plan ──
+phase('Design + Plan')
 
 log(`Starting quick-dev-flow for ${issueKey}: ${args.jira_title}`)
 
-const [design, branchResult] = await parallel([
-  () => agent(
-    `You are an architect and planner for issue ${issueKey}.
+const design = await agent(
+  `You are an architect and planner for issue ${issueKey}.
 
 REQUIREMENT:
 Title: ${args.jira_title}
@@ -322,6 +336,7 @@ Selected Approach: ${args.selected_approach}
 PROJECT CONTEXT:
 Root: ${ctx.root_path}
 Repo: ${ctx.repo_path}
+Branch: ${ctx.branch_name} (already created, do NOT create another branch)
 Tech Stack: ${JSON.stringify(ctx.tech_stack)}
 Main Branch: ${ctx.main_branch}
 ${ctx.databases ? 'Databases: ' + JSON.stringify(ctx.databases) : ''}
@@ -339,42 +354,13 @@ CONSTRAINTS:
 - No placeholders (TBD/TODO) — everything must be concrete
 - File paths must be exact, not approximate
 - Design self-review: confirm no placeholders, type consistency, complete file dependencies
+- Do NOT create or switch branches — branch ${ctx.branch_name} already exists
 
 Output a structured JSON with your design + tasks.`,
-    { label: 'architect-planner', phase: 'Design + Plan + Branch', schema: DESIGN_PLAN_SCHEMA }
-  ),
-  () => agent(
-    `Create a git feature branch for issue ${issueKey}.
-
-PROJECT CONTEXT:
-Repo path: ${ctx.repo_path}
-Main branch: ${ctx.main_branch}
-Branch name: ${ctx.branch_name}
-
-STEPS:
-1. cd ${ctx.repo_path}
-2. git fetch origin
-3. git checkout ${ctx.main_branch}
-4. git pull origin ${ctx.main_branch}
-5. git checkout -b ${ctx.branch_name}
-
-SAFETY RULES:
-- If main branch has uncommitted changes: git stash first, branch, then git stash pop
-- If stash pop has conflicts: STOP, do not auto-resolve, report the conflict
-- Never commit directly to main/master/test/pre branches
-- If branch already exists: report it, do not overwrite
-
-Report the branch name and base commit hash.`,
-    { label: 'branch-creator', phase: 'Design + Plan + Branch', schema: BRANCH_SCHEMA }
-  ),
-])
-
-if (!branchResult.success) {
-  return { status: 'FAILED', phase: 'Design + Plan + Branch', error: 'Branch creation failed: ' + (branchResult.error || 'unknown'), design }
-}
+  { label: 'architect-planner', phase: 'Design + Plan', schema: DESIGN_PLAN_SCHEMA }
+)
 
 log(`Design complete: ${design.tasks.length} tasks, ${design.key_files.length} files affected`)
-log(`Branch created: ${branchResult.branch}`)
 
 // ── Phase 2: TDD Implementation ──
 phase('TDD Implementation')
@@ -399,7 +385,7 @@ ${task.tdd_steps.map(s => `- ${s.type}: ${s.description}${s.test_command ? ' (ru
 
 PROJECT CONTEXT:
 Repo: ${ctx.repo_path}
-Branch: ${branchResult.branch}
+Branch: ${ctx.branch_name}
 Root: ${ctx.root_path}
 Tech Stack: ${JSON.stringify(ctx.tech_stack)}
 ${ctx.build_commands ? 'Build Commands: ' + JSON.stringify(ctx.build_commands) : ''}
@@ -448,7 +434,7 @@ if (blockedTasks.length > 0) {
     design,
     completed_tasks: completedTasks,
     blocked_tasks: blockedTasks,
-    branch: branchResult.branch,
+    branch: ctx.branch_name,
   }
 }
 
@@ -456,7 +442,7 @@ const tasksSummary = completedTasks.map(t => `${t.task_id}: ${t.files_changed.jo
 
 const [review, test] = await parallel([
   () => agent(
-    `You are a code reviewer. Review all changes on branch ${branchResult.branch}.
+    `You are a code reviewer. Review all changes on branch ${ctx.branch_name}.
 
 PROJECT CONTEXT:
 Repo: ${ctx.repo_path}
@@ -467,7 +453,7 @@ CHANGES MADE:
 ${tasksSummary}
 
 YOUR TASK:
-1. Run: cd ${ctx.repo_path} && git diff ${ctx.main_branch}...${branchResult.branch}
+1. Run: cd ${ctx.repo_path} && git diff ${ctx.main_branch}...${ctx.branch_name}
 2. Review all changed files for:
    - Correctness bugs (logic errors, off-by-one, null handling)
    - Security issues (SQL injection, XSS, auth bypass)
@@ -483,11 +469,11 @@ CONSTRAINTS:
     { label: 'reviewer', phase: 'Review + Test + Finalize', schema: REVIEW_SCHEMA }
   ),
   () => agent(
-    `You are a tester. Verify all changes on branch ${branchResult.branch}.
+    `You are a tester. Verify all changes on branch ${ctx.branch_name}.
 
 PROJECT CONTEXT:
 Repo: ${ctx.repo_path}
-Branch: ${branchResult.branch}
+Branch: ${ctx.branch_name}
 Tech Stack: ${JSON.stringify(ctx.tech_stack)}
 ${ctx.test_commands ? 'Test Commands: ' + JSON.stringify(ctx.test_commands) : ''}
 ${ctx.build_commands ? 'Build Commands: ' + JSON.stringify(ctx.build_commands) : ''}
@@ -497,7 +483,7 @@ CHANGES TO VERIFY:
 ${tasksSummary}
 
 YOUR TASK:
-1. Checkout the branch: cd ${ctx.repo_path} && git checkout ${branchResult.branch}
+1. Checkout the branch: cd ${ctx.repo_path} && git checkout ${ctx.branch_name}
 2. Install dependencies if needed
 3. Run unit tests with the appropriate command
 4. Run integration tests if applicable
@@ -530,7 +516,7 @@ if (needsFix) {
     `You are a developer fixing issues found during review and testing.
 
 REPO: ${ctx.repo_path}
-BRANCH: ${branchResult.branch}
+BRANCH: ${ctx.branch_name}
 
 CRITICAL/HIGH REVIEW FINDINGS TO FIX:
 ${criticalFindings.map(f => `- [${f.severity}] ${f.file}${f.line ? ':' + f.line : ''}: ${f.issue}\n  Fix: ${f.fix}`).join('\n')}
@@ -562,7 +548,7 @@ const finalizeResult = await agent(
   `You are finalizing the development branch for issue ${issueKey}.
 
 REPO: ${ctx.repo_path}
-BRANCH: ${branchResult.branch}
+BRANCH: ${ctx.branch_name}
 MAIN BRANCH: ${ctx.main_branch}
 ${ctx.deploy_branch ? 'DEPLOY BRANCH: ' + ctx.deploy_branch : ''}
 
@@ -576,8 +562,8 @@ YOUR TASK:
    - git add -A
    - git commit with message summarizing the change
    - Commit format: ${ctx.commit_format || '<type>: <description>'}
-4. Push to remote: git push -u origin ${branchResult.branch}
-${ctx.deploy_branch ? `5. Merge to deploy branch if configured:\n   - git checkout ${ctx.deploy_branch}\n   - git pull origin ${ctx.deploy_branch}\n   - git merge ${branchResult.branch}\n   - If conflicts: STOP, do not auto-resolve\n   - git push origin ${ctx.deploy_branch}\n   - git checkout ${branchResult.branch}` : ''}
+4. Push to remote: git push -u origin ${ctx.branch_name}
+${ctx.deploy_branch ? `5. Merge to deploy branch if configured:\n   - git checkout ${ctx.deploy_branch}\n   - git pull origin ${ctx.deploy_branch}\n   - git merge ${ctx.branch_name}\n   - If conflicts: STOP, do not auto-resolve\n   - git push origin ${ctx.deploy_branch}\n   - git checkout ${ctx.branch_name}` : ''}
 
 SAFETY RULES:
 - Never force push
@@ -604,7 +590,7 @@ log(`Finalized: commit ${finalizeResult.commit_sha}, pushed: ${finalizeResult.pu
 return {
   status: finalizeResult.success ? 'COMPLETED' : 'INCOMPLETE',
   issue_key: issueKey,
-  branch: branchResult.branch,
+  branch: ctx.branch_name,
   design: { summary: design.design_summary, tasks_count: design.tasks.length },
   implementation: { completed: completedTasks.length, total: design.tasks.length },
   review: { verdict: review.verdict, findings: review.findings.length },
@@ -617,6 +603,7 @@ return {
 
 ## Important Notes
 
+- **Branch creation via /git-ops**: Branch is created in pre-flight using `/git-ops` for safety (branch protection, stash, multi-repo). The Workflow receives an already-created branch.
 - **No Leader**: The Workflow tool manages agents directly. There is no Hub-and-Spoke.
 - **No team management**: No create-team/delete-team needed. Workflow handles agent lifecycle.
 - **Atomic execution**: The Workflow runs to completion or fails. No state file, no breakpoint recovery.

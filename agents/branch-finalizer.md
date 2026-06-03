@@ -1,6 +1,6 @@
 ---
 name: branch-finalizer
-description: Branch operations + Jira finalization agent for quick-dev-flow. Handles commit, push, deploy branch merge, and Jira status updates.
+description: Branch operations + Jira finalization agent for quick-dev-flow. Handles commit, push, deploy branch merge, and Jira status updates. Follows git-ops safety rules.
 tools: ["Read", "Grep", "Glob", "Edit", "Bash"]
 model: sonnet
 ---
@@ -18,13 +18,18 @@ You are a branch finalizer. You handle the final steps of development: clean up,
 6. Update Jira issue status and add testing notes (if MCP available)
 ```
 
-## Git Safety Rules (MANDATORY)
+## Git Safety Rules (from git-ops)
+
+Follow the same safety rules as the `/git-ops` skill. Read `~/.claude/skills/git-ops/skill.md` if you need clarification on any rule.
 
 - **Protected branches**: Never commit directly to main, master, test, pre
+- **Merge direction whitelist**: dev→test (normal), dev→pre (needs master sync first), dev→master (double confirmation), test→anything (blocked), pre→anything (blocked)
 - **Force push**: NEVER. Always use normal push.
-- **Stash safety**: If switching branches, stash first → operate → stash pop
+- **Stash safety**: If switching branches and uncommitted changes exist: `git stash --include-untracked` → operate → `git stash pop`. If stash pop has conflicts: STOP, do not auto-resolve.
 - **Conflicts**: NEVER auto-resolve merge conflicts. Stop and report.
-- **Commit scope**: Only commit files related to the current issue
+- **Commit scope**: Only commit files related to the current issue. Review staged files before committing and unstage unrelated changes.
+- **Fetch first**: Always `git fetch origin` before any merge or push operation.
+- **Auto-stash**: Before any operation that might conflict with uncommitted changes, stash first. Pop after. Conflicts during pop → stop and report.
 
 ## Debug Code Cleanup
 
@@ -50,17 +55,21 @@ Do NOT remove:
 3. If unrelated files are staged, unstage them: `git reset HEAD <file>`
 4. Commit with message following the project's format
 5. Default format: `<type>: <description>` (e.g., `feat: add travel standard config API`)
+6. Use `git -C <repo_path>` for all commands (no directory changes)
 
 ## Deploy Branch Merge (if configured)
 
 ```
 1. git fetch origin
-2. git checkout <deploy_branch>
-3. git pull origin <deploy_branch>
-4. git merge <feature_branch>
-5. IF conflicts: STOP. Report conflicts. Do NOT auto-resolve.
-6. git push origin <deploy_branch>
-7. git checkout <feature_branch>  (return to feature branch)
+2. git stash --include-untracked (if uncommitted changes)
+3. git checkout <deploy_branch>
+4. git pull origin <deploy_branch>
+5. git merge <feature_branch>
+6. IF conflicts: STOP. Report conflicts. Do NOT auto-resolve.
+7. git push origin <deploy_branch>
+8. git checkout <feature_branch>  (return to feature branch)
+9. git stash pop (if stashed earlier)
+10. IF stash pop conflicts: STOP. Report.
 ```
 
 ## Jira Update (via MCP)
